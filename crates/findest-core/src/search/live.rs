@@ -18,7 +18,7 @@ use rayon::prelude::*;
 
 use super::index::{Excludes, PACKAGE_EXTENSIONS};
 use super::query::Query;
-use super::run::{Ctx, Scratch, SearchOptions, Subject, Tri, read_text_file};
+use super::run::{Contents, Ctx, Scratch, SearchOptions, Subject, Tri, read_contents};
 use crate::listing::Entry;
 
 /// Live progress, shared with the UI.
@@ -113,7 +113,7 @@ impl Walk<'_> {
                 if found.is_dir || found.size() > self.opts.max_content_bytes {
                     return false;
                 }
-                let Some(bytes) = read_text_file(&found.path, self.opts.max_content_bytes) else { return false };
+                let Contents::Text(bytes) = read_contents(&found.path, self.opts.max_content_bytes) else { return false };
                 (Ctx { subject: found, content: Some(&bytes) }).test(&self.query.root, scratch) == Tri::Yes
             }
         }

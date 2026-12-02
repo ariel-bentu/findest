@@ -30,6 +30,8 @@ regex = "1"
 # Pure-Rust regexes (no Oniguruma C library).
 syntect = { version = "5", default-features = false, features = ["default-syntaxes", "default-themes", "regex-fancy"] }
 memchr = "2"
+# Inflating zipped documents (Office, OpenDocument, iWork) for `content:`.
+miniz_oxide = "0.8"
 pulldown-cmark = { version = "0.13", default-features = false }
 objc2 = "0.6"
 block2 = "0.6"
@@ -37,6 +39,7 @@ objc2-foundation = "0.3"
 objc2-app-kit = { version = "0.3", features = ["objc2-core-graphics", "objc2-uniform-type-identifiers"] }
 objc2-uniform-type-identifiers = "0.3"
 objc2-quick-look-ui = "0.3"
+objc2-pdf-kit = { version = "0.3", default-features = false, features = ["std", "PDFDocument"] }
 # PDF pages for the viewer, drawn by macOS.
 objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGBitmapContext", "CGColorSpace", "CGContext", "CGImage", "CGPDFDocument", "CGPDFPage", "CGAffineTransform"] }
 objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFURL", "CFCGTypes"] }

@@ -40,7 +40,7 @@ Terms separated by spaces must all match, so quote the whole query for the shell
 | `file:`, `folder:` | only files or only folders |
 | `path:src`, `src/main` | matches against the full path (any term containing `/`) |
 | `regex:^\d{4}-` | regular expression on the name |
-| `content:"TODO"` | text inside files. This is slow on its own, so always combine it with `ext:` or `--in` |
+| `content:"TODO"` | text inside files (Office documents, iWork and PDFs too). This is slow on its own, so always combine it with `ext:` or `--in` |
 
 Run `findest search --help` for the full reference.
 

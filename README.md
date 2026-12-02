@@ -165,11 +165,13 @@ Findest keeps an in-memory index of file names, a design inspired by FSearch and
 | `path:src`, `src/main` | full path |
 | `regex:^\d{4}-` | regular expression |
 | `case:`, `nocase:` | force case sensitivity |
-| `content:"TODO"` | text inside files (pair it with other terms to stay fast) |
+| `content:"TODO"` | text inside files, documents included (pair it with other terms to stay fast) |
 | `status:Ready`, `type:TenantData` | in a source: an attribute it shows as a column |
 | `hidden:` | include hidden files |
 
 Search **This folder** or **Everywhere**. Press ↓ or Enter to move to the results. Esc or the ✕ in the box clears the query; Esc again closes search. Run `cargo run --release -p findest-core --example search_bench` to benchmark indexing and search on your machine.
+
+**Content search** (`content:`) reads the files themselves; there's no index of their contents. On macOS it asks Spotlight which files contain the word and reads those first, so most results show up in a second or two; then it checks every other file, since Spotlight's index misses some (it splits words at `_`, keeps only part of big files, and lags behind changes). Every result is verified against the file itself. Results appear as they're found, and a long search can be paused (⏸) or stopped (⏹), keeping what it found. It looks inside documents too: Word, Excel and PowerPoint, OpenDocument, Pages, Keynote and Numbers, and PDFs with a text layer. Cloud files that aren't downloaded are skipped rather than downloaded. A content search starts when typing pauses. To measure it on your machine, see `crates/findest-core/examples/content_bench.rs`.
 
 **Live** searches the disk directly instead of the index, with the same query language: it sees every change at once and works anywhere (other drives, network shares, folders the index leaves out), at about the speed of [fd](https://github.com/sharkdp/fd) — fine for a project folder, seconds for a whole home folder. Findest switches to it by itself when "This folder" isn't indexed or there's no index (indexing is off or still building). Compare it with fd on your machine: `cargo run --release -p findest-core --example search_bench -- live ~/dev main.rs`.
 

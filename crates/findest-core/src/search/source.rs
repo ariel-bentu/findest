@@ -14,7 +14,7 @@ use serde_json::json;
 
 use super::live::{LiveProgress, sort_like_index};
 use super::query::{Node, Pred, Query, Text};
-use super::run::{Ctx, Scratch, SearchOptions, Subject, Tri, read_text_file};
+use super::run::{Contents, Ctx, Scratch, SearchOptions, Subject, Tri, read_contents};
 use crate::listing::Entry;
 use crate::sources::{SourceError, Sources};
 
@@ -224,7 +224,7 @@ impl Tester<'_> {
                 if self.sources.needs_fetch(&entry.path) && self.sources.fetch(&entry.path).is_err() {
                     return false;
                 }
-                let Some(bytes) = read_text_file(&entry.path, self.opts.max_content_bytes) else { return false };
+                let Contents::Text(bytes) = read_contents(&entry.path, self.opts.max_content_bytes) else { return false };
                 (Ctx { subject: &item, content: Some(&bytes) }).test(&self.query.root, &mut scratch) == Tri::Yes
             }
         }

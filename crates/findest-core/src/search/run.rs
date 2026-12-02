@@ -5,13 +5,17 @@
 //! file contents evaluate to "maybe" here (three-valued logic), so pass 2 only
 //! reads the files that could still match.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use rayon::prelude::*;
 
-use super::index::Index;
+use super::index::{FLAG_SYMLINK, Index};
+use super::{doc_text, spotlight};
 use super::query::{Node, Pred, Query};
 
 #[derive(Clone, Debug)]
@@ -34,6 +38,8 @@ impl Default for SearchOptions {
 pub struct SearchResult {
     /// Matching entry ids, sorted by name.
     pub ids: Vec<u32>,
+    /// Cloud files not searched because they aren't downloaded.
+    pub not_downloaded: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -182,7 +188,7 @@ impl<S: Subject> Ctx<'_, S> {
             Pred::Modified(range) => range.contains(subject.mtime()).into(),
             Pred::Hidden => Tri::Yes,
             Pred::Attr { key, value } => subject.attribute(key).is_some_and(|v| v.to_lowercase() == *value).into(),
-            Pred::Content(re) => {
+            Pred::Content { re, .. } => {
                 if subject.is_dir() {
                     return Tri::No;
                 }
@@ -203,6 +209,57 @@ pub fn search(
     opts: &SearchOptions,
     scanned: &AtomicUsize,
     cancel: &AtomicBool,
+) -> Option<SearchResult> {
+    let progress = ContentProgress::default();
+    let result = run(index, query, opts, &progress, cancel, None);
+    scanned.fetch_add(progress.read.load(Ordering::Relaxed), Ordering::Relaxed);
+    result
+}
+
+/// Progress of a content search, shared with the UI.
+#[derive(Default)]
+pub struct ContentProgress {
+    /// Text files read so far.
+    pub read: AtomicUsize,
+    /// Files checked so far (read, or skipped as binary or unreadable).
+    pub checked: AtomicUsize,
+    /// Files the first phase checks; set when it starts.
+    pub first_phase: AtomicUsize,
+    /// Files the second phase checks (those Spotlight didn't point to); set
+    /// when it starts.
+    pub second_phase: AtomicUsize,
+    /// Matches so far, unsorted.
+    pub found: Mutex<Vec<u32>>,
+    /// While set, no more files are read (those being read finish); clearing
+    /// it resumes the search.
+    pub paused: AtomicBool,
+    /// Cloud files skipped because they aren't downloaded.
+    pub not_downloaded: AtomicUsize,
+}
+
+/// Like `search`, but content queries are read in two phases: first the
+/// files Spotlight says contain the words (and those it can't vouch for),
+/// then all the others. Matches go to `progress.found` as they're found.
+pub fn search_staged(
+    index: &Index,
+    query: &Query,
+    opts: &SearchOptions,
+    progress: &ContentProgress,
+    cancel: &AtomicBool,
+) -> Option<SearchResult> {
+    let hits = query.has_content.then(|| spotlight::files_containing(&spotlight_scope(index, opts), &query.content_words)).flatten();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+    run(index, query, opts, progress, cancel, hits.as_ref().map(|h| (h, now)))
+}
+
+fn run(
+    index: &Index,
+    query: &Query,
+    opts: &SearchOptions,
+    progress: &ContentProgress,
+    cancel: &AtomicBool,
+    // Spotlight's answer for the query's words, and the time now.
+    spotlight: Option<(&HashSet<PathBuf>, i64)>,
 ) -> Option<SearchResult> {
     let include_hidden = opts.include_hidden || query.wants_hidden;
     let check = |scratch: &mut Scratch, id: u32| {
@@ -226,35 +283,162 @@ pub fn search(
         return None;
     }
     if !query.has_content {
-        return Some(SearchResult { ids: pass1.into_iter().map(|(id, _)| id).collect() });
+        return Some(SearchResult { ids: pass1.into_iter().map(|(id, _)| id).collect(), ..Default::default() });
     }
 
-    // Pass 2: read only the files whose match depends on their contents.
-    let ids: Vec<u32> = pass1
-        .into_par_iter()
-        .map_init(Scratch::default, |scratch, (id, verdict)| {
-            if verdict == Tri::Yes {
-                return Some(id);
+    // Pass 2: read only the files whose match depends on their contents,
+    // those Spotlight points to first.
+    let mut matched: Vec<bool> = pass1.iter().map(|&(_, verdict)| verdict == Tri::Yes).collect();
+    progress.found.lock().unwrap().extend(pass1.iter().filter(|(_, v)| *v == Tri::Yes).map(|&(id, _)| id));
+    let maybe: Vec<usize> = (0..pass1.len()).filter(|&i| pass1[i].1 == Tri::Maybe).collect();
+    let (first, second): (Vec<usize>, Vec<usize>) = match spotlight {
+        Some((hits, now)) => maybe.into_par_iter().partition(|&i| read_first(index, pass1[i].0, hits, now)),
+        None => (maybe, Vec::new()),
+    };
+    let read_batch = |positions: &[usize]| -> Vec<usize> {
+        positions
+            .par_iter()
+            .map_init(Scratch::default, |scratch, &i| {
+                let id = pass1[i].0;
+                if cancel.load(Ordering::Relaxed) {
+                    return None;
+                }
+                progress.checked.fetch_add(1, Ordering::Relaxed);
+                if index.size(id) > opts.max_content_bytes {
+                    return None;
+                }
+                let bytes = match read_contents(&index.path(id), opts.max_content_bytes) {
+                    Contents::Text(bytes) => bytes,
+                    Contents::NotDownloaded => {
+                        progress.not_downloaded.fetch_add(1, Ordering::Relaxed);
+                        return None;
+                    }
+                    Contents::Nothing => return None,
+                };
+                progress.read.fetch_add(1, Ordering::Relaxed);
+                let ctx = Ctx { subject: &Indexed { index, id }, content: Some(&bytes) };
+                let hit = ctx.test(&query.root, scratch) == Tri::Yes;
+                if hit {
+                    progress.found.lock().unwrap().push(id);
+                }
+                hit.then_some(i)
+            })
+            .flatten()
+            .collect()
+    };
+    // Read in batches, so a pause takes effect quickly; only this thread
+    // waits while paused (the pool's threads stay free for other searches).
+    let read = |positions: &[usize]| -> Vec<usize> {
+        let mut hits = Vec::new();
+        for batch in positions.chunks(512) {
+            while progress.paused.load(Ordering::Relaxed) && !cancel.load(Ordering::Relaxed) {
+                std::thread::sleep(std::time::Duration::from_millis(50));
             }
-            if cancel.load(Ordering::Relaxed) || index.size(id) > opts.max_content_bytes {
-                return None;
+            if cancel.load(Ordering::Relaxed) {
+                break;
             }
-            let bytes = read_text_file(&index.path(id), opts.max_content_bytes)?;
-            scanned.fetch_add(1, Ordering::Relaxed);
-            let ctx = Ctx { subject: &Indexed { index, id }, content: Some(&bytes) };
-            (ctx.test(&query.root, scratch) == Tri::Yes).then_some(id)
-        })
-        .flatten()
-        .collect();
-    (!cancel.load(Ordering::Relaxed)).then_some(SearchResult { ids })
+            hits.extend(read_batch(batch));
+        }
+        hits
+    };
+    progress.first_phase.store(first.len(), Ordering::Relaxed);
+    for i in read(&first) {
+        matched[i] = true;
+    }
+    progress.second_phase.store(second.len(), Ordering::Relaxed);
+    for i in read(&second) {
+        matched[i] = true;
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
+    let ids = pass1.iter().zip(&matched).filter(|(_, m)| **m).map(|(&(id, _), _)| id).collect();
+    Some(SearchResult { ids, not_downloaded: progress.not_downloaded.load(Ordering::Relaxed) })
 }
 
-/// The file's bytes, or `None` for unreadable or binary files (NUL in the first 8 KB).
-pub(crate) fn read_text_file(path: &std::path::Path, max: u64) -> Option<Vec<u8>> {
+/// The folders a search covers, for Spotlight.
+fn spotlight_scope(index: &Index, opts: &SearchOptions) -> Vec<PathBuf> {
+    match opts.under {
+        Some(dir) => vec![index.path(dir)],
+        // Root entries are named by their full path.
+        None => (0..index.len() as u32)
+            .filter(|&id| index.parent(id).is_none() && !index.is_removed(id))
+            .map(|id| PathBuf::from(index.name(id)))
+            .collect(),
+    }
+}
+
+/// Whether to read the file in the first phase: Spotlight says it contains
+/// a word, or Spotlight can't be trusted about it.
+fn read_first(index: &Index, id: u32, hits: &HashSet<PathBuf>, now: i64) -> bool {
+    let path = index.path(id);
+    // Spotlight indexes a symlinked file under its target's path.
+    if index.flags(id) & FLAG_SYMLINK != 0 {
+        let Some(real) = fs::read_link(&path).ok().map(|t| spotlight::normalize(&path.parent().unwrap_or(&path).join(t))) else {
+            return true;
+        };
+        let Ok(meta) = fs::metadata(&real) else { return true };
+        let mtime = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs() as i64);
+        return hits.contains(&real) || spotlight_unsure(meta.len(), mtime, now);
+    }
+    hits.contains(&path) || spotlight_unsure(index.size(id), index.mtime(id), now) || is_document(index.lower_name(id))
+}
+
+/// Spotlight keeps only part of a big file's words, and takes a while to
+/// catch up with changes.
+fn spotlight_unsure(size: u64, mtime: i64, now: i64) -> bool {
+    size > 100 * 1024 || now - mtime < 3600
+}
+
+/// What `content:` searches in a file.
+pub(crate) enum Contents {
+    Text(Vec<u8>),
+    /// A cloud file that isn't on this Mac: reading it would download it.
+    NotDownloaded,
+    /// Binary, or unreadable.
+    Nothing,
+}
+
+/// A file's text: a document's extracted text, or a text file's bytes (at
+/// most `max` of them; binary files, with a NUL in the first 8 KB, have none).
+pub(crate) fn read_contents(path: &Path, max: u64) -> Contents {
+    if not_downloaded(path) {
+        return Contents::NotDownloaded;
+    }
+    let ext = path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
+    let doc = ext.as_deref().and_then(doc_text::kind);
+    if doc == Some(doc_text::Kind::Pdf) {
+        return doc_text::text(path, doc_text::Kind::Pdf, &[]).map_or(Contents::Nothing, Contents::Text);
+    }
     let mut bytes = Vec::new();
-    fs::File::open(path).ok()?.take(max).read_to_end(&mut bytes).ok()?;
-    let head = &bytes[..bytes.len().min(8192)];
-    (!head.contains(&0)).then_some(bytes)
+    if fs::File::open(path).and_then(|f| f.take(max).read_to_end(&mut bytes)).is_err() {
+        return Contents::Nothing;
+    }
+    // Zipped documents; anything else with their extensions (a `.key` that's a key file) is read as text.
+    if let Some(kind) = doc
+        && bytes.starts_with(b"PK\x03\x04")
+    {
+        return doc_text::text(path, kind, &bytes).map_or(Contents::Nothing, Contents::Text);
+    }
+    if bytes[..bytes.len().min(8192)].contains(&0) { Contents::Nothing } else { Contents::Text(bytes) }
+}
+
+/// A document whose text `content:` extracts (they're read in the first phase).
+fn is_document(name: &str) -> bool {
+    name.rsplit_once('.').is_some_and(|(_, ext)| doc_text::kind(ext).is_some())
+}
+
+/// A cloud file (iCloud Drive, OneDrive, …) whose contents aren't on this Mac.
+#[cfg(target_os = "macos")]
+fn not_downloaded(path: &Path) -> bool {
+    use std::os::macos::fs::MetadataExt;
+    const SF_DATALESS: u32 = 0x4000_0000;
+    fs::metadata(path).is_ok_and(|m| m.st_flags() & SF_DATALESS != 0)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn not_downloaded(_path: &Path) -> bool {
+    false
 }
 
 #[cfg(test)]
@@ -301,6 +485,41 @@ mod tests {
         assert_eq!(names(&index, "content:todo | readme", &o), ["main.rs", "notes.txt", "README.md"]);
         assert_eq!(names(&index, "!content:todo ext:rs;txt;md", &o), ["README.md"]);
         assert!(names(&index, "content:nothing-like-this", &o).is_empty());
+    }
+
+    #[test]
+    fn two_phase_content_search() {
+        let tmp = sample_tree();
+        let index = sample_index(tmp.path());
+        let o = SearchOptions::default();
+        let id = |p: &str| index.find(&tmp.path().join(p)).unwrap();
+        // Spotlight knows notes.txt has the word; an hour later nothing counts as just changed.
+        let hits = HashSet::from([tmp.path().join("Photos/notes.txt")]);
+        let later = index.mtime(id("Photos/notes.txt")) + 7200;
+        for q in ["content:todo", "content:TODO ext:txt", "content:todo | readme", "!content:todo ext:rs;txt;md"] {
+            let query = parse(q).unwrap();
+            let progress = ContentProgress::default();
+            let staged = run(&index, &query, &o, &progress, &AtomicBool::new(false), Some((&hits, later))).unwrap();
+            let normal = search(&index, &query, &o, &AtomicUsize::new(0), &AtomicBool::new(false)).unwrap();
+            assert_eq!(staged.ids, normal.ids, "{q}: same results, same order");
+        }
+        // Spotlight's file is read (and found) first; main.rs only in the second phase.
+        let query = parse("content:todo").unwrap();
+        let progress = ContentProgress::default();
+        run(&index, &query, &o, &progress, &AtomicBool::new(false), Some((&hits, later))).unwrap();
+        assert_eq!(*progress.found.lock().unwrap(), [id("Photos/notes.txt"), id("Projects/findest/src/main.rs")]);
+        assert!(progress.second_phase.load(Ordering::Relaxed) > 0);
+
+        // Paused: nothing is read until it resumes.
+        let progress = ContentProgress::default();
+        progress.paused.store(true, Ordering::Relaxed);
+        std::thread::scope(|s| {
+            let search = s.spawn(|| run(&index, &query, &o, &progress, &AtomicBool::new(false), Some((&hits, later))));
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            assert_eq!(progress.checked.load(Ordering::Relaxed), 0, "nothing read while paused");
+            progress.paused.store(false, Ordering::Relaxed);
+            assert_eq!(search.join().unwrap().unwrap().ids.len(), 2, "resumed and finished");
+        });
     }
 
     #[test]

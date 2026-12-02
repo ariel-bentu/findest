@@ -2,11 +2,11 @@
 //! queries against the shared index. Results replace the folder listing.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use findest_core::listing::Entry;
-use findest_core::search::{self, Excludes, LiveProgress, SearchOptions};
+use findest_core::search::{self, ContentProgress, Excludes, LiveProgress, SearchOptions};
 use findest_core::sources;
 use gpui::{AppContext, Context, Entity, Focusable, ScrollStrategy, Subscription, Task, Window};
 
@@ -26,13 +26,19 @@ pub struct SearchUi {
     pub running: bool,
     /// Matches found (results shown may be capped).
     pub total: usize,
-    /// Files read so far for `content:`.
-    pub scanned: Arc<AtomicUsize>,
+    /// Progress of the running (or last) indexed content search.
+    pub content: Option<Arc<ContentProgress>>,
+    /// Cloud files the last content search skipped (not downloaded).
+    pub not_downloaded: usize,
+    /// The last content search was stopped before it read every file.
+    stopped: bool,
     pub has_content: bool,
     /// The results shown are for the current query.
     has_results: bool,
     /// Always search the disk directly instead of the index.
     pub live: bool,
+    /// The query text last searched for.
+    searched: String,
     /// The running (or last) search walks the disk; its progress.
     pub live_progress: Option<Arc<LiveProgress>>,
     cancel: Arc<AtomicBool>,
@@ -79,7 +85,7 @@ impl Browser {
             input
         });
         let subscriptions = vec![
-            cx.observe(&input, |this, _, cx| this.run_search(cx)),
+            cx.observe(&input, |this, _, cx| this.on_query_edited(cx)),
             cx.subscribe_in(&input, window, |this, input, event, window, cx| match event {
                 TextInputEvent::Confirm | TextInputEvent::Down => this.focus_results(window, cx),
                 TextInputEvent::Cancel => {
@@ -101,10 +107,13 @@ impl Browser {
             note: None,
             running: false,
             total: 0,
-            scanned: Arc::new(AtomicUsize::new(0)),
+            content: None,
+            not_downloaded: 0,
+            stopped: false,
             has_content: false,
             has_results: false,
             live: false,
+            searched: String::new(),
             live_progress: None,
             cancel: Arc::new(AtomicBool::new(false)),
             _task: None,
@@ -163,6 +172,15 @@ impl Browser {
         self.run_search(cx);
     }
 
+    /// The query field changed: search again if its text did (the field
+    /// also notifies for hovering, the cursor and selection).
+    fn on_query_edited(&mut self, cx: &mut Context<Self>) {
+        let Some(search) = &self.search else { return };
+        if search.input.read(cx).text().trim() != search.searched {
+            self.run_search(cx);
+        }
+    }
+
     /// (Re)runs the current query in the background; results replace `entries`.
     pub fn run_search(&mut self, cx: &mut Context<Self>) {
         self.start_search(false, cx);
@@ -180,6 +198,7 @@ impl Browser {
         search.cancel.store(true, Ordering::Relaxed);
         search.cancel = Arc::new(AtomicBool::new(false));
         let text = search.input.read(cx).text().trim().to_string();
+        search.searched = text.clone();
         if !refresh {
             search.has_results = false;
         }
@@ -209,9 +228,15 @@ impl Browser {
             (None, _, _) => None,
         };
         search.has_content = query.has_content;
-        search.scanned.store(0, Ordering::Relaxed);
+        search.content = None;
+        search.not_downloaded = 0;
+        search.stopped = false;
         search.running = true;
         let cancel = search.cancel.clone();
+        // Content searches read files: wait until typing pauses (each
+        // keystroke starts over, cancelling the wait).
+        let executor = cx.background_executor().clone();
+        let delay = if query.has_content && !refresh { TYPING_PAUSE } else { Duration::ZERO };
         // A source is searched through its adapter: the cache folder only
         // holds what's been opened, so neither the index nor the disk will do.
         let source_dir = current_dir.clone().filter(|d| !search.everywhere && sources::global().contains(d));
@@ -223,6 +248,10 @@ impl Browser {
                 search.live_progress = Some(progress.clone());
                 let opts = SearchOptions { under: None, include_hidden, max_content_bytes };
                 let work = cx.background_executor().spawn(async move {
+                    executor.timer(delay).await;
+                    if cancel.load(Ordering::Relaxed) {
+                        return Ok(None);
+                    }
                     search::source::search_source(sources::global(), &dir, &query, &text, &opts, &progress, &cancel)
                 });
                 search._task = Some(cx.spawn(async move |this, cx| {
@@ -258,16 +287,27 @@ impl Browser {
             (Some(index), Some(under), None) if !search.live => {
                 search.note = None;
                 search.live_progress = None;
-                let scanned = search.scanned.clone();
+                let progress = Arc::new(ContentProgress::default());
+                search.content = query.has_content.then(|| progress.clone());
                 let opts = SearchOptions { under, include_hidden, max_content_bytes };
                 let work = cx.background_executor().spawn(async move {
-                    let result = search::search(&index, &query, &opts, &scanned, &cancel)?;
+                    executor.timer(delay).await;
+                    if cancel.load(Ordering::Relaxed) {
+                        return None;
+                    }
+                    let result = search::search_staged(&index, &query, &opts, &progress, &cancel)?;
                     let entries: Vec<Entry> = result.ids.iter().take(max_results).map(|&id| index.entry(id)).collect();
-                    Some((entries, result.ids.len()))
+                    Some((entries, result.ids.len(), result.not_downloaded))
                 });
                 search._task = Some(cx.spawn(async move |this, cx| {
-                    let Some((entries, total)) = work.await else { return };
-                    this.update(cx, |this, cx| this.show_results(entries, total, refresh, cx)).ok();
+                    let Some((entries, total, not_downloaded)) = work.await else { return };
+                    this.update(cx, |this, cx| {
+                        if let Some(search) = &mut this.search {
+                            search.not_downloaded = not_downloaded;
+                        }
+                        this.show_results(entries, total, refresh, cx);
+                    })
+                    .ok();
                 }));
             }
             (index, _, None) => {
@@ -285,6 +325,10 @@ impl Browser {
                 let excludes = Excludes::new(&self.config.search.exclude);
                 let opts = SearchOptions { under: None, include_hidden, max_content_bytes };
                 let work = cx.background_executor().spawn(async move {
+                    executor.timer(delay).await;
+                    if cancel.load(Ordering::Relaxed) {
+                        return None;
+                    }
                     let mut found = search::live_search(&roots, &query, &opts, &excludes, &progress, &cancel)?;
                     let total = found.len();
                     found.truncate(max_results);
@@ -304,7 +348,7 @@ impl Browser {
                     cx.background_executor().timer(Duration::from_millis(250)).await;
                     let running = this
                         .update(cx, |this, cx| {
-                            this.show_live_matches_so_far(max_results, cx);
+                            this.show_live_matches_so_far(max_results, false, cx);
                             cx.notify();
                             this.search.as_ref().is_some_and(|s| s.running)
                         })
@@ -318,10 +362,26 @@ impl Browser {
         cx.notify();
     }
 
-    /// While a live search runs, shows what it found so far (sorted),
-    /// keeping the selection and scroll position.
-    fn show_live_matches_so_far(&mut self, max_results: usize, cx: &mut Context<Self>) {
+    /// While a live or content search runs, shows what it found so far
+    /// (sorted), keeping the selection and scroll position.
+    /// `force`: even if the number of matches hasn't changed.
+    fn show_live_matches_so_far(&mut self, max_results: usize, force: bool, cx: &mut Context<Self>) {
         let Some(search) = &self.search else { return };
+        if let Some(progress) = search.content.clone().filter(|_| search.running) {
+            let Some(index) = cx.try_global::<IndexService>().and_then(|s| s.index.clone()) else { return };
+            let mut ids = progress.found.lock().unwrap().clone();
+            if ids.len() == self.entries.len() && !force {
+                return;
+            }
+            ids.sort_by(|&a, &b| index.cmp_ids(a, b));
+            let total = ids.len();
+            let entries = ids.iter().take(max_results).map(|&id| index.entry(id)).collect();
+            self.show_results(entries, total, true, cx);
+            if let Some(search) = &mut self.search {
+                search.running = true; // not done yet
+            }
+            return;
+        }
         let Some(progress) = search.live_progress.clone().filter(|_| search.running) else { return };
         let mut entries = progress.found.lock().unwrap().clone();
         if entries.len() == self.entries.len() {
@@ -382,7 +442,6 @@ impl Browser {
             return Some((error.clone(), true));
         }
         if search.running {
-            let scanned = search.scanned.load(Ordering::Relaxed);
             // A source search: its note names the source ("Searching URM canary…").
             if let Some(note) = search.note.as_ref().filter(|_| !search.everywhere && self.in_source()) {
                 return Some((note.clone(), false));
@@ -399,11 +458,27 @@ impl Browser {
                     false,
                 ));
             }
+            let digits = |n: usize| findest_core::info::group_digits(n as u64);
             return Some((
-                if search.has_content && scanned > 0 {
-                    format!("Searching contents… {} files read", findest_core::info::group_digits(scanned as u64))
-                } else {
-                    "Searching…".into()
+                match &search.content {
+                    Some(p) if p.paused.load(Ordering::Relaxed) => {
+                        let found = digits(p.found.lock().unwrap().len());
+                        let total = p.first_phase.load(Ordering::Relaxed) + p.second_phase.load(Ordering::Relaxed);
+                        match total.saturating_sub(p.checked.load(Ordering::Relaxed)) {
+                            0 => format!("Paused · {found} found"),
+                            left => format!("Paused · {found} found · {} files left", digits(left)),
+                        }
+                    }
+                    // Second phase: the files Spotlight didn't point to.
+                    Some(p) if p.second_phase.load(Ordering::Relaxed) > 0 => {
+                        let first = p.first_phase.load(Ordering::Relaxed);
+                        let left = (first + p.second_phase.load(Ordering::Relaxed)).saturating_sub(p.checked.load(Ordering::Relaxed));
+                        format!("{} found · checking {} more files…", digits(p.found.lock().unwrap().len()), digits(left))
+                    }
+                    Some(p) if p.read.load(Ordering::Relaxed) > 0 => {
+                        format!("Searching contents… {} files read", digits(p.read.load(Ordering::Relaxed)))
+                    }
+                    _ => "Searching…".into(),
                 },
                 false,
             ));
@@ -428,7 +503,40 @@ impl Browser {
             Some(note) if search.live_progress.is_some() => format!("{text} · {note}"),
             _ => text,
         };
+        let text = if search.stopped { format!("{text} · stopped") } else { text };
+        let text = match search.not_downloaded {
+            0 => text,
+            1 => format!("{text} · 1 cloud file isn't downloaded, so it wasn't searched"),
+            n => format!("{text} · {} cloud files aren't downloaded, so they weren't searched", findest_core::info::group_digits(n as u64)),
+        };
         Some((text, false))
+    }
+
+    /// A content search is running (it can be paused or cancelled): whether
+    /// it's paused.
+    pub fn content_search_paused(&self) -> Option<bool> {
+        let search = self.search.as_ref().filter(|s| s.running)?;
+        search.content.as_ref().map(|p| p.paused.load(Ordering::Relaxed))
+    }
+
+    /// Pauses the running content search (what it found stays), or resumes it.
+    pub fn toggle_pause_search(&mut self, cx: &mut Context<Self>) {
+        if let Some(progress) = self.search.as_ref().and_then(|s| s.content.as_ref()) {
+            progress.paused.fetch_xor(true, Ordering::Relaxed);
+        }
+        cx.notify();
+    }
+
+    /// Stops the running content search, keeping what it found.
+    pub fn stop_search(&mut self, cx: &mut Context<Self>) {
+        self.show_live_matches_so_far(self.config.search.max_results.max(1), true, cx);
+        let Some(search) = &mut self.search else { return };
+        search.cancel.store(true, Ordering::Relaxed);
+        search._task = None;
+        search.running = false;
+        search.has_results = true;
+        search.stopped = true;
+        cx.notify();
     }
 
     pub fn scope_label(&self) -> String {
@@ -438,6 +546,9 @@ impl Browser {
         }
     }
 }
+
+/// How long typing must pause before a content search starts.
+const TYPING_PAUSE: Duration = Duration::from_millis(800);
 
 fn query_is_slow(search: &SearchUi) -> bool {
     search.has_content || search.live_progress.is_some()
@@ -463,7 +574,7 @@ pub const SYNTAX_EXAMPLES: &[(&str, &str)] = &[
     ("path:projects", "match the full path (or any term with a /)"),
     ("regex:^IMG_\\d{4}", "regular expression on the name"),
     ("case:README", "force case-sensitive (nocase: for insensitive)"),
-    ("ext:md content:TODO", "text inside files (add filters to keep it fast)"),
+    ("ext:md content:TODO", "text inside files, documents and PDFs too (add filters to keep it fast)"),
     ("status:Ready", "in a source: by one of its columns"),
     ("hidden: .zshrc", "include hidden files"),
 ];

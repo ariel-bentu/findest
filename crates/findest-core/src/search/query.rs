@@ -31,6 +31,9 @@ pub struct Query {
     pub has_content: bool,
     /// The query explicitly asks for hidden entries.
     pub wants_hidden: bool,
+    /// Words that files must contain to match (the plain-text `content:`
+    /// terms outside a NOT), which Spotlight can be asked about.
+    pub(crate) content_words: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -51,7 +54,8 @@ pub(crate) enum Pred {
     Size(Range),
     Modified(Range),
     Hidden,
-    Content(regex::bytes::Regex),
+    /// `word` is the text looked for when it's a plain word (not a regex).
+    Content { re: regex::bytes::Regex, word: Option<String> },
     /// `key:value` for a key that isn't built in: a source entry's attribute
     /// equals the value (case-insensitive; the value is lowercase).
     Attr { key: String, value: String },
@@ -95,7 +99,18 @@ pub fn parse(input: &str) -> Result<Query, String> {
     if parser.pos < parser.tokens.len() {
         return Err("unmatched \")\"".into());
     }
-    Ok(Query { root, has_content: parser.has_content, wants_hidden: parser.wants_hidden })
+    let mut content_words = Vec::new();
+    required_words(&root, &mut content_words);
+    Ok(Query { root, has_content: parser.has_content, wants_hidden: parser.wants_hidden, content_words })
+}
+
+/// Plain `content:` words Spotlight can look up, outside any NOT.
+fn required_words(node: &Node, out: &mut Vec<String>) {
+    match node {
+        Node::And(nodes) | Node::Or(nodes) => nodes.iter().for_each(|n| required_words(n, out)),
+        Node::Leaf(Pred::Content { word: Some(word), .. }) if super::spotlight::can_look_up(word) => out.push(word.clone()),
+        Node::All | Node::Not(_) | Node::Leaf(_) => {}
+    }
 }
 
 // ---- Lexer -------------------------------------------------------------
@@ -184,7 +199,31 @@ fn lex(input: &str) -> Result<Vec<Tok>, String> {
             }
         }
     }
-    Ok(tokens)
+    Ok(join_key_values(tokens))
+}
+
+/// Keys that need a value, so `content: test` means `content:test`.
+const VALUE_KEYS: &[&str] = &["content", "text", "ext", "size", "dm", "modified", "date"];
+
+/// Joins a word ending in a value key's `:` with the word after it.
+fn join_key_values(tokens: Vec<Tok>) -> Vec<Tok> {
+    let mut out: Vec<Tok> = Vec::with_capacity(tokens.len());
+    for tok in tokens {
+        if let Tok::Word { text: value, quoted } = &tok
+            && let Some(Tok::Word { text, quoted: key_quoted }) = out.last_mut()
+            && !*key_quoted
+            && text.strip_suffix(':').is_some_and(|k| {
+                let key = k.rsplit(':').next().unwrap_or(k);
+                VALUE_KEYS.iter().any(|v| v.eq_ignore_ascii_case(key))
+            })
+        {
+            text.push_str(value);
+            *key_quoted = *quoted;
+            continue;
+        }
+        out.push(tok);
+    }
+    out
 }
 
 // ---- Parser ------------------------------------------------------------
@@ -295,7 +334,8 @@ impl Parser {
                         .build()
                         .map_err(|e| format!("content: {e}"))?;
                     self.has_content = true;
-                    filters.push(Node::Leaf(Pred::Content(re)));
+                    let word = (!regex).then(|| value.to_string());
+                    filters.push(Node::Leaf(Pred::Content { re, word }));
                     rest = "";
                     break;
                 }
@@ -513,8 +553,18 @@ mod tests {
         assert!(parse("regex:(").is_err());
         assert!(parse("size:>10zb").is_err());
         assert!(parse("dm:someday").is_err());
+        // A space after a key that needs a value is ignored.
+        assert_eq!(parse("content: todo").unwrap().content_words, ["todo"]);
+        assert_eq!(parse(r#"file:content: "two words""#).unwrap().has_content, true);
+        assert!(parse("ext: rs").is_ok() && parse("size: >1mb").is_ok());
+        assert!(matches!(parse("hidden: x").unwrap().root, Node::And(_)), "hidden: still stands alone");
         let q = parse("file:content:todo ext:rs").unwrap();
         assert!(q.has_content);
+        assert_eq!(q.content_words, ["todo"]);
+        let words = |q: &str| parse(q).unwrap().content_words;
+        assert_eq!(words("content:TODO | content:FIXME !content:skip"), ["TODO", "FIXME"]);
+        assert!(words("regex:content:TOD.").is_empty(), "a regex isn't a word");
+        assert!(words(r#"content:"two words""#).is_empty());
         assert!(parse("hidden: x").unwrap().wants_hidden);
         // Unknown "keys" are just text (e.g. a name with a colon).
         assert!(matches!(parse("12:30").unwrap().root, Node::Leaf(Pred::Name(_))));

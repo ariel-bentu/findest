@@ -650,7 +650,9 @@ impl Browser {
         if config_changed {
             self.reload_config(window, cx);
         }
-        if refresh {
+        // Search results follow the index instead (see `on_index_updated`):
+        // re-running here would restart a content search on every change.
+        if refresh && !self.search_active(cx) {
             if let Location::Dir(dir) = &self.location
                 && !dir.exists()
             {

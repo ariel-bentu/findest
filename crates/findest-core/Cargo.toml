@@ -19,6 +19,12 @@ syntect.workspace = true
 memchr.workspace = true
 chrono.workspace = true
 pulldown-cmark.workspace = true
+miniz_oxide.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2.workspace = true
+objc2-foundation = { workspace = true, features = ["NSString", "NSURL"] }
+objc2-pdf-kit.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

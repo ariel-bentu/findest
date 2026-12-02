@@ -931,6 +931,37 @@ impl Browser {
                         .text_color(if is_error { theme.danger } else { theme.text_muted })
                         .child(summary),
                 )
+                .children(self.content_search_paused().map(|paused| {
+                    let button = |id: &'static str, label: &'static str, hint: &'static str| {
+                        div()
+                            .id(id)
+                            .flex_none()
+                            .px_1()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .text_color(theme.text_muted)
+                            .hover(|s| s.bg(theme.hover).text_color(theme.text))
+                            .tooltip(tooltip(hint))
+                            .child(label)
+                    };
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_none()
+                        .gap_1()
+                        .child(
+                            button(
+                                "pause-search",
+                                if paused { "▶" } else { "⏸" },
+                                if paused { "Resume the search" } else { "Pause the search (results so far stay)" },
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_pause_search(cx))),
+                        )
+                        .child(
+                            button("stop-search", "⏹", "Stop the search (results so far stay)")
+                                .on_click(cx.listener(|this, _, _, cx| this.stop_search(cx))),
+                        )
+                }))
                 .children(search.sign_in.as_ref().map(|id| self.render_sign_in("search", id, cx)))
                 .children(index_status.map(|status| {
                     div()
