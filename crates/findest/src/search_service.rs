@@ -38,6 +38,11 @@ const UPDATE_INTERVAL: Duration = Duration::from_secs(3);
 const MAX_CHANGED: usize = 200_000;
 /// Changed paths kept while paused before settling for a full rescan.
 const MAX_PENDING: usize = 100_000;
+/// When FSEvents drops events (a burst of changes, e.g. a build), wait at
+/// least this long after the last full scan before the next (Unix seconds);
+/// changes that did arrive are applied meanwhile. Busy builds can drop
+/// events every minute, and each full scan takes a while.
+const MIN_RESCAN_GAP: i64 = 10 * 60;
 /// Save the index with the changes applied since at most this often (seconds).
 const SAVE_INTERVAL: i64 = 60 * 60;
 
@@ -172,10 +177,12 @@ fn next_work(cx: &mut AsyncApp) -> Option<Work> {
             return None;
         }
         let mut pending = s.pending.lock().unwrap();
+        let now = chrono::Utc::now().timestamp();
         let stale = s.scan_needed
-            || pending.rescan
             || s.index.as_ref().is_none_or(|i| {
-                chrono::Utc::now().timestamp() - i.built_at >= FULL_SCAN_INTERVAL || i.changed_count() > MAX_CHANGED
+                (pending.rescan && now - i.built_at >= MIN_RESCAN_GAP)
+                    || now - i.built_at >= FULL_SCAN_INTERVAL
+                    || i.changed_count() > MAX_CHANGED
             });
         if stale {
             Some(Work::Scan)
@@ -324,6 +331,8 @@ fn save_if_due(cx: &mut AsyncApp) {
             let pending = s.pending.lock().unwrap();
             !s.building
                 && !pending.replaying
+                // Events were dropped: the index may miss changes until the rescan.
+                && !pending.rescan
                 && s.through >= pending.history_end
                 && i.updated_at > s.saved_at
                 && chrono::Utc::now().timestamp() >= s.save_due_at
@@ -405,7 +414,7 @@ fn watch_roots(config: &SearchConfig, pending: Arc<Mutex<Pending>>, replay_from:
                 fsevents::Event::Rescan(path) => pending.rescan |= path.is_none_or(|p| relevant(&p)),
             }
         }
-        if pending.rescan || pending.paths.len() > MAX_PENDING {
+        if pending.paths.len() > MAX_PENDING {
             // A full rescan is coming anyway (e.g. after a long pause).
             pending.rescan = true;
             pending.paths.clear();

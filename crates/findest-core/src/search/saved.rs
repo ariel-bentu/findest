@@ -55,13 +55,17 @@ impl ScanMark {
             .then_some(saved.event_id)
     }
 
-    /// Saves `index` with this mark. The mark goes first and comes back
-    /// last, so a mark never claims an index newer than the one saved.
+    /// Saves `index` with this mark: the index first, then the mark, each
+    /// replaced in one step. Interrupted in between (the app quit while
+    /// saving), the older mark stays with the newer index, which only
+    /// replays changes it already has (harmless: their folders are re-read).
+    /// Removing the mark first instead would cost a full rescan.
     pub fn save_with(&self, index: &Index) -> std::io::Result<()> {
-        let _ = std::fs::remove_file(Self::path());
         index.save(&Index::default_path())?;
         let json = serde_json::to_vec(self).map_err(std::io::Error::other)?;
-        std::fs::write(Self::path(), json)
+        let tmp = Self::path().with_extension("tmp");
+        std::fs::write(&tmp, json)?;
+        std::fs::rename(tmp, Self::path())
     }
 }
 
